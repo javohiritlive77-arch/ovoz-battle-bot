@@ -20,9 +20,15 @@ Kanalga yozish formati (bot kanalda admin bo'lishi kerak):
   vaqt: 24
 
 KONKURS faqat bot ichidagi "KONKURS yaratish" tugmasi orqali yaratiladi.
+
+OVOZ BERISH:
+  Kanal postidagi ishtirokchi tugmasi -> t.me/bot?start=vote_<battle>_<ishtirokchi>
+  -> bot majburiy kanallarni tekshiradi -> "Siz @username ga ovoz berdingiz".
+  Bitta battleda 1 marta ovoz. Kanaldan chiqsa ovoz avtomatik olib tashlanadi.
 """
 import asyncio
 import html
+import json
 import logging
 import os
 import random
@@ -59,6 +65,10 @@ TZ = timezone(timedelta(hours=5))  # O'zbekiston vaqti
 MAX_PART = 90            # bitta battle/konkursdagi maksimal ishtirokchi
 DEFAULT_PRIZE = "Hozircha Sir 🤫"
 
+# Kanaldan chiqib ovozi o'chgan odam qayta obuna bo'lsa, yana ovoz bera oladimi?
+ALLOW_REVOTE_AFTER_LEAVE = True
+VERIFY_INTERVAL = 600    # soniya: ovoz beruvchilar obunasini davriy tekshirish
+
 bot: Bot = None
 BOT_USERNAME = ""
 BOT_ID = 0
@@ -66,6 +76,7 @@ ADMINS = {OWNER_ID} if OWNER_ID else set()
 dirty = set()            # qayta chizilishi kerak postlar
 ADMIN_USER_MODE = set()   # admin foydalanuvchi menyusiga o'tgan IDlar
 pending_end = {}         # (pid, uid) -> vaqt  (tugatishni tasdiqlash)
+_invite_cache = {}       # chat_id -> invite link
 
 esc = html.escape
 router = Router()
@@ -156,12 +167,14 @@ async def db_init():
     if "valid" not in ballot_cols:
         await _db.execute("ALTER TABLE ballots ADD COLUMN valid INTEGER DEFAULT 1")
 
-    cols = {r[1] for r in await (await _db.execute('PRAGMA table_info(battles)')).fetchall()}
-    for n, d in [('button_text','TEXT DEFAULT '''),('button_color',"TEXT DEFAULT 'green'"),('finish_mode',"TEXT DEFAULT 'time'"),('max_participants','INTEGER DEFAULT 0'),('required_channels',"TEXT DEFAULT '[]'")]:
-        if n not in cols: await _db.execute(f'ALTER TABLE battles ADD COLUMN {n} {d}')
+    cols = {r[1] for r in await (await _db.execute("PRAGMA table_info(battles)")).fetchall()}
+    for n, d in [("button_text", "TEXT DEFAULT ''"), ("button_color", "TEXT DEFAULT 'green'"),
+                 ("finish_mode", "TEXT DEFAULT 'time'"), ("max_participants", "INTEGER DEFAULT 0"),
+                 ("required_channels", "TEXT DEFAULT '[]'")]:
+        if n not in cols:
+            await _db.execute(f"ALTER TABLE battles ADD COLUMN {n} {d}")
     await _db.commit()
     if await scalar("SELECT COUNT(*) FROM quiz_questions") == 0:
-        import json
         for q, o, c in SEED_QUIZ:
             await ex("INSERT INTO quiz_questions(q,opts,correct) VALUES(?,?,?)",
                      (q, json.dumps(o, ensure_ascii=False), c))
@@ -305,9 +318,11 @@ def t(lang, key):
 USER_MENU_BUTTON = "👥 Foydalanuvchilar menyusi"
 ADMIN_MENU_BUTTON = "🛠 Admin menyusi"
 
+
 def user_menu_kb(lang):
     rows = [[KeyboardButton(text=t(lang, k)) for k in r] for r in MENU_ROWS]
     return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
+
 
 def admin_reply_kb():
     # Telegram Bot API tugma fon rangini o'zgartirishga ruxsat bermaydi.
@@ -315,11 +330,12 @@ def admin_reply_kb():
               "🎟 Promokodlar", "🛍 Do'kon", "❓ Viktorina", "⚙️ Sozlamalar",
               "👥 Foydalanuvchilar", "👑 Adminlar", "🔥 Faol battle/konkurslar",
               USER_MENU_BUTTON]
-    rows = [[KeyboardButton(text=labels[i]), KeyboardButton(text=labels[i+1])]
+    rows = [[KeyboardButton(text=labels[i]), KeyboardButton(text=labels[i + 1])]
             for i in range(0, 10, 2)]
     rows.append([KeyboardButton(text=labels[10])])
     rows.append([KeyboardButton(text=labels[11])])
     return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
+
 
 def menu_kb(lang, uid):
     if is_admin(uid) and uid not in ADMIN_USER_MODE:
@@ -434,18 +450,150 @@ async def missing_for_poll(uid, channel_id, poll_id=None):
             miss.append(ch["title"] if ch else "kanal")
     except Exception:
         pass
-    for r in await not_subscribed(uid): miss.append(r['title'])
+    for r in await not_subscribed(uid):
+        miss.append(r["title"])
     if poll_id:
-        import json
-        p = await one('SELECT required_channels FROM battles WHERE id=?', (poll_id,))
-        try: extras = json.loads(p['required_channels'] or '[]') if p else []
-        except Exception: extras = []
+        p = await one("SELECT required_channels FROM battles WHERE id=?", (poll_id,))
+        try:
+            extras = json.loads(p["required_channels"] or "[]") if p else []
+        except Exception:
+            extras = []
         for x in extras:
             try:
-                cm = await bot.get_chat_member(int(x['id']), uid)
-                if cm.status in ('left','kicked'): miss.append(x.get('title','majburiy kanal'))
-            except Exception: miss.append(x.get('title','majburiy kanal'))
+                cm = await bot.get_chat_member(int(x["id"]), uid)
+                if cm.status in ("left", "kicked"):
+                    miss.append(x.get("title", "majburiy kanal"))
+            except Exception:
+                miss.append(x.get("title", "majburiy kanal"))
     return list(dict.fromkeys(miss))
+
+
+# ============================================================== OVOZ BERISH (yangi)
+async def chat_link(chat_id, username=None):
+    if username:
+        return f"https://t.me/{username}"
+    if chat_id in _invite_cache:
+        return _invite_cache[chat_id]
+    try:
+        link = await bot.export_chat_invite_link(chat_id)
+    except Exception:
+        link = None
+    if link:
+        _invite_cache[chat_id] = link
+    return link
+
+
+async def poll_requirements(pid):
+    """Battle uchun shart bo'lgan barcha kanallar: [{id, title, link}]"""
+    b = await one("SELECT * FROM battles WHERE id=?", (pid,))
+    if not b:
+        return []
+    out = []
+    ch = await one("SELECT title, username FROM channels WHERE id=?", (b["channel_id"],))
+    out.append({"id": b["channel_id"], "title": ch["title"] if ch else "Kanal",
+                "link": await chat_link(b["channel_id"], ch["username"] if ch else None)})
+    for r in await req_list():
+        out.append({"id": r["chat_id"], "title": r["title"], "link": r["link"]})
+    try:
+        for x in json.loads(b["required_channels"] or "[]"):
+            out.append({"id": int(x["id"]), "title": x.get("title", "Majburiy kanal"),
+                        "link": x.get("link")})
+    except Exception:
+        pass
+    seen, uniq = set(), []
+    for x in out:
+        if x["id"] not in seen:
+            seen.add(x["id"])
+            uniq.append(x)
+    return uniq
+
+
+async def unsubscribed_chats(uid, reqs):
+    bad = []
+    for r in reqs:
+        try:
+            mm = await bot.get_chat_member(r["id"], uid)
+            if mm.status in ("left", "kicked"):
+                bad.append(r)
+        except Exception:
+            pass
+    return bad
+
+
+async def cast_vote(pid, uid, cand):
+    """Atomik: faqat ovozi yo'q (yoki bekor qilingan) bo'lsa yozadi. True = yozildi."""
+    if ALLOW_REVOTE_AFTER_LEAVE:
+        sql = ("INSERT INTO ballots(poll_id,voter_id,cand_id,ts,valid) VALUES(?,?,?,?,1) "
+               "ON CONFLICT(poll_id,voter_id) DO UPDATE SET cand_id=excluded.cand_id, "
+               "ts=excluded.ts, valid=1 WHERE ballots.valid=0")
+    else:
+        sql = "INSERT OR IGNORE INTO ballots(poll_id,voter_id,cand_id,ts,valid) VALUES(?,?,?,?,1)"
+    async with _lock:
+        cur = await _db.execute(sql, (pid, uid, cand, int(time.time())))
+        await _db.commit()
+        return cur.rowcount > 0
+
+
+async def process_vote(tg_user, pid, cand):
+    """Ovoz berish jarayoni. Qaytaradi: (matn, klaviatura yoki None)."""
+    b = await one("SELECT * FROM battles WHERE id=?", (pid,))
+    if not b or b["status"] != "active":
+        return "🏁 Bu ovoz berish yakunlangan.", None
+    if b["ends_at"] and b["ends_at"] <= time.time():
+        await finish_poll(pid)
+        return "🏁 Ovoz berish vaqti tugagan.", None
+    uid = tg_user.id
+    c = await one("SELECT * FROM entrants WHERE poll_id=? AND user_id=?", (pid, cand))
+    if not c:
+        return "❌ Bu ishtirokchi topilmadi yoki ro'yxatdan chiqarilgan.", None
+    if cand == uid:
+        return "❌ O'zingizga ovoz bera olmaysiz.", None
+
+    async def already():
+        prev = await one("SELECT cand_id FROM ballots WHERE poll_id=? AND voter_id=? AND valid=1", (pid, uid))
+        if not prev:
+            return None
+        pc = await one("SELECT * FROM entrants WHERE poll_id=? AND user_id=?", (pid, prev["cand_id"]))
+        who = uname(pc) if pc else "boshqa ishtirokchi"
+        return (f"ℹ️ Siz bu battleda allaqachon <b>{who}</b> ga ovoz bergansiz.\n"
+                "Bitta battleda faqat 1 marta ovoz berish mumkin.")
+
+    msg = await already()
+    if msg:
+        return msg, None
+
+    bad = await unsubscribed_chats(uid, await poll_requirements(pid))
+    if bad:
+        rows = [[InlineKeyboardButton(text=f"📢 {r['title']}", url=r["link"])]
+                for r in bad if r.get("link")]
+        rows.append([InlineKeyboardButton(text="✅ Obuna bo'ldim, tekshirish",
+                                          callback_data=f"vchk:{pid}:{cand}")])
+        return ("📌 Ovoz berish uchun avval quyidagi kanallarga obuna bo'ling, "
+                "so'ng <b>«Tekshirish»</b> tugmasini bosing:",
+                InlineKeyboardMarkup(inline_keyboard=rows))
+
+    await ensure_user(tg_user)
+    if not await cast_vote(pid, uid, cand):
+        return (await already()) or "ℹ️ Siz allaqachon ovoz bergansiz.", None
+    dirty.add(pid)
+    await pay_ref(uid)
+    return (f"✅ Siz <b>{uname(c)}</b> ga ovoz berdingiz!\n\n"
+            "⚠️ Kanaldan yoki majburiy kanallardan chiqib ketsangiz, ovozingiz avtomatik olib tashlanadi.\n"
+            "Rahmat! 🗳"), None
+
+
+@router.callback_query(F.data.startswith("vchk:"))
+async def cb_vote_check(cb: CallbackQuery):
+    _, pid, cand = cb.data.split(":")
+    text, kb = await process_vote(cb.from_user, int(pid), int(cand))
+    if kb is not None:
+        await cb.answer("❌ Hali hamma kanallarga obuna bo'lmadingiz!", show_alert=True)
+    else:
+        await cb.answer()
+    try:
+        await cb.message.edit_text(text, reply_markup=kb)
+    except TelegramBadRequest:
+        pass
 
 
 async def pay_ref(uid):
@@ -542,15 +690,14 @@ async def render_post(pid):
     L.append("\n🤖 @" + BOT_USERNAME)
     kb = None
     if active:
-        if is_battle: join_label = "➕ Qatnashish"
+        if is_battle:
+            join_label = "➕ Qatnashish"
         else:
-            mark = {"red":"🟥", "green":"🟩", "blue":"🟦"}.get(b["button_color"] or "green", "🟩")
+            mark = {"red": "🟥", "green": "🟩", "blue": "🟦"}.get(b["button_color"] or "green", "🟩")
             join_label = f"{mark} {b['button_text'] or 'Qatnashish'} ({len(parts)})"
         rows = [[InlineKeyboardButton(text=join_label, callback_data=f"j:{pid}")]]
         for r in sorted(parts, key=lambda x: x["joined_at"]):
-            # Ovoz berish botdagi /start deep-link orqali amalga oshadi.
-            # Telegram foydalanuvchi nomidan /start ni avtomatik bosishga ruxsat bermaydi;
-            # link botni kerakli ovoz berish amali bilan ochadi.
+            # Ism tugmasi botni /start vote_<battle>_<ishtirokchi> bilan ochadi.
             vote_url = f"https://t.me/{BOT_USERNAME}?start=vote_{pid}_{r['user_id']}"
             rows.append([InlineKeyboardButton(
                 text=f"🗳 {uname(r, True)[:25]} — {r['votes']} ovoz", url=vote_url)])
@@ -619,7 +766,6 @@ async def verify_all(pid):
     b = await one("SELECT * FROM battles WHERE id=?", (pid,))
     chats = [b["channel_id"]] + [r["chat_id"] for r in await req_list()]
     try:
-        import json
         chats += [int(x["id"]) for x in json.loads(b["required_channels"] or "[]")]
     except Exception:
         pass
@@ -636,6 +782,43 @@ async def verify_all(pid):
     for uid, ok in res:
         if not ok:
             await remove_from_poll(pid, uid)
+
+
+async def verify_voters(pid):
+    """Faol battledagi ovoz beruvchilar hali ham obunami — chiqib ketganlarning ovozi olib tashlanadi."""
+    chats = [r["id"] for r in await poll_requirements(pid)]
+    voters = [r["voter_id"] for r in await many(
+        "SELECT DISTINCT voter_id FROM ballots WHERE poll_id=? AND valid=1", (pid,))]
+    sem = asyncio.Semaphore(5)
+
+    async def chk(uid):
+        async with sem:
+            ok = await still_subscribed(uid, chats)
+            await asyncio.sleep(0.15)
+            return uid, ok
+
+    res = await asyncio.gather(*[chk(u) for u in voters])
+    for uid, ok in res:
+        if not ok:
+            await remove_from_poll(pid, uid)
+            try:
+                await bot.send_message(
+                    uid, "⚠️ Siz majburiy kanaldan chiqib ketdingiz, shuning uchun bergan ovozingiz "
+                         "hisobdan chiqarildi. Qayta obuna bo'lsangiz, yana ovoz bera olasiz.")
+            except Exception:
+                pass
+
+
+async def verifier():
+    """Har VERIFY_INTERVAL soniyada faol postlarni tekshiradi (chat_member hodisasi kelmay qolsa ham ishlaydi)."""
+    while True:
+        await asyncio.sleep(VERIFY_INTERVAL)
+        try:
+            for r in await many("SELECT id FROM battles WHERE status='active'"):
+                await verify_voters(r["id"])
+                await asyncio.sleep(2)
+        except Exception as e:
+            log.warning("verifier: %s", e)
 
 
 async def finish_poll(pid):
@@ -755,7 +938,12 @@ class CreateFlow(StatesGroup):
 
 
 class ContestFlow(StatesGroup):
-    body = State(); button_text = State(); channel = State(); required = State(); finish_value = State(); confirm = State()
+    body = State()
+    button_text = State()
+    channel = State()
+    required = State()
+    finish_value = State()
+    confirm = State()
 
 
 class SupportFlow(StatesGroup):
@@ -820,16 +1008,18 @@ async def cmd_start(m: Message, command: CommandObject, state: FSMContext):
     await state.clear()
     args = command.args or ""
     u, _ = await ensure_user(m.from_user, args)
+
+    # Ovoz berish: kanal postidagi ism tugmasi -> /start vote_<battle>_<ishtirokchi>
+    vm = re.fullmatch(r"vote_(\d+)_(\d+)", args)
+    if vm:
+        pid, cand = map(int, vm.groups())
+        text, kb = await process_vote(m.from_user, pid, cand)
+        return await m.answer(text, reply_markup=kb)
+
     if not await gate(m):
         return
     if args.startswith("voters_") and args[7:].isdigit():
         return await send_voters(m, int(args[7:]))
-    # Kanal postidagi ovoz tugmasi botni /start payload bilan ochadi.
-    # Foydalanuvchi Telegram ko'rsatgan Start tugmasini bir marta bosishi kerak.
-    vote_match = re.fullmatch(r"vote_(\d+)_(\d+)", args)
-    if vote_match:
-        pid, cand = map(int, vote_match.groups())
-        return await vote_from_start(m, pid, cand)
     await m.answer(t(u["lang"], "welcome"), reply_markup=menu_kb(u["lang"], m.from_user.id))
 
 
@@ -883,7 +1073,8 @@ async def h_battle(m, u):
 
 async def h_contest(m, u):
     chans = await my_admin_channels(m.from_user.id)
-    if not chans: return await m.answer("❗ Bot admin bo'lgan kanalingiz topilmadi. Botni kanalingizga admin qiling.")
+    if not chans:
+        return await m.answer("❗ Bot admin bo'lgan kanalingiz topilmadi. Botni kanalingizga admin qiling.")
     await m.answer("🏆 Konkurs yaratish oynasini ochish uchun pastdagi 🏆 KONKURS yaratish tugmasini yana bosing.")
 
 
@@ -949,7 +1140,6 @@ async def h_top(m, u):
 
 
 async def h_profile(m, u):
-    import json  # noqa: F401
     uid = u["id"]
     refs = await scalar("SELECT COUNT(*) FROM users WHERE ref_by=? AND ref_paid=1", (uid,))
     made = await scalar("SELECT COUNT(*) FROM battles WHERE creator_id=?", (uid,))
@@ -1008,7 +1198,6 @@ async def h_bonus(m, u):
 
 
 async def h_quiz(m, u):
-    import json
     today = datetime.now(TZ).strftime("%Y-%m-%d")
     if u["last_quiz"] == today:
         await m.answer("🧠 Bugun viktorinada qatnashgansiz. Ertaga yangi savol!")
@@ -1026,7 +1215,6 @@ async def h_quiz(m, u):
 
 @router.callback_query(F.data.startswith("q:"))
 async def cb_quiz(cb: CallbackQuery):
-    import json
     _, qid, idx = cb.data.split(":")
     q = await one("SELECT * FROM quiz_questions WHERE id=?", (int(qid),))
     if not q:
@@ -1102,6 +1290,7 @@ ADMIN_ACTIONS = {
     "🔥 Faol battle/konkurslar": ("act", "Faol battle/konkurslar"),
 }
 
+
 @router.message(F.chat.type == "private", F.text.in_(set(MENU) | set(ADMIN_ACTIONS) | {USER_MENU_BUTTON, ADMIN_MENU_BUTTON}))
 async def on_menu(m: Message, state: FSMContext):
     await state.clear()
@@ -1116,13 +1305,16 @@ async def on_menu(m: Message, state: FSMContext):
         return
     if is_admin(m.from_user.id) and m.text in ADMIN_ACTIONS:
         action, title = ADMIN_ACTIONS[m.text]
-        # Reply-keyboard bosilganda oraliq "➡️ ..." tugmasi chiqarmasdan,
-        # mavjud admin callback funksiyasini shu zahoti ishga tushiramiz.
+
+        # Reply-keyboard bosilganda mavjud admin callback funksiyasini shu zahoti ishga tushiramiz.
         async def _send(text, reply_markup=None, **kwargs):
             return await m.answer(text, reply_markup=reply_markup, **kwargs)
+
         fake_message = SimpleNamespace(answer=_send, edit_text=_send, chat=m.chat)
+
         async def _cb_answer(*args, **kwargs):
             return None
+
         fake_cb = SimpleNamespace(
             data=f"adm:{action}", from_user=m.from_user,
             message=fake_message, answer=_cb_answer
@@ -1203,138 +1395,208 @@ async def promo_use(m: Message, state: FSMContext):
 # =============================== KONKURS YARATISH (alohida sozlamalar)
 CANCEL_TEXT = "❌ Bekor qilish"
 CANCEL_KB = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=CANCEL_TEXT)]], resize_keyboard=True)
-COLOR_LABELS = {"red":"🟥 Qizil", "green":"🟩 Yashil", "blue":"🟦 Ko'k"}
+COLOR_LABELS = {"red": "🟥 Qizil", "green": "🟩 Yashil", "blue": "🟦 Ko'k"}
 
-async def start_contest_create(m, u):
-    chans = await my_admin_channels(m.from_user.id)
-    if not chans: return await m.answer("❗ Bot admin bo'lgan kanalingiz topilmadi. Botni kanalingizga admin qiling.")
-    # Start state for the separate contest wizard.
-    # State is passed by the menu dispatcher through its FSM context in the message handler below.
-    await m.answer("🏆 KONKURS YARATISH\n\nBoshlash uchun menyudagi konkurs tugmasini bosing.")
-
-async def contest_begin_state(m):
-    # The caller's message is the prompt; FSM is set by caller's state handler entry below.
-    pass
 
 @router.message(F.text == CANCEL_TEXT)
 async def cancel_any_flow(m, state: FSMContext):
-    await state.clear(); u=await get_user(m.from_user.id)
-    await m.answer("❎ Bekor qilindi.", reply_markup=menu_kb(u['lang'] if u else 'uz', m.from_user.id))
+    await state.clear()
+    u = await get_user(m.from_user.id)
+    await m.answer("❎ Bekor qilindi.", reply_markup=menu_kb(u["lang"] if u else "uz", m.from_user.id))
+
 
 @router.message(F.text == "🏆 KONKURS yaratish")
 async def contest_start_text(m: Message, state: FSMContext):
-    if not is_admin(m.from_user.id) and not await get_user(m.from_user.id): return
-    chans=await my_admin_channels(m.from_user.id)
-    if not chans: return await m.answer("❗ Bot admin bo'lgan kanalingiz topilmadi.")
-    await state.clear(); await state.set_state(ContestFlow.body)
+    if not is_admin(m.from_user.id) and not await get_user(m.from_user.id):
+        return
+    chans = await my_admin_channels(m.from_user.id)
+    if not chans:
+        return await m.answer("❗ Bot admin bo'lgan kanalingiz topilmadi.")
+    await state.clear()
+    await state.set_state(ContestFlow.body)
     await m.answer("🏆 KONKURS YARATISH\n\n1. Konkurs matnini yuboring:", reply_markup=CANCEL_KB)
+
 
 @router.message(ContestFlow.body)
 async def contest_body(m: Message, state: FSMContext):
-    body=(m.text or '').strip()
-    if not body: return await m.answer('Matn bo‘sh bo‘lmasin.', reply_markup=CANCEL_KB)
+    body = (m.text or "").strip()
+    if not body:
+        return await m.answer("Matn bo'sh bo'lmasin.", reply_markup=CANCEL_KB)
     await state.update_data(c_body=body[:3500])
-    kb=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=COLOR_LABELS[c],callback_data=f'ccolor:{c}')] for c in ('red','green','blue')]+[[InlineKeyboardButton(text=CANCEL_TEXT,callback_data='ccancel')]])
-    await m.answer('2. Tugma fon rangini tanlang:',reply_markup=kb)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=COLOR_LABELS[c], callback_data=f"ccolor:{c}")] for c in ("red", "green", "blue")
+    ] + [[InlineKeyboardButton(text=CANCEL_TEXT, callback_data="ccancel")]])
+    await m.answer("2. Tugma fon rangini tanlang:", reply_markup=kb)
 
-@router.callback_query(F.data.startswith('ccolor:'))
-async def contest_color(cb: CallbackQuery,state:FSMContext):
-    color=cb.data.split(':')[1]
-    if color not in COLOR_LABELS:return await cb.answer('Rang xato',show_alert=True)
-    await state.update_data(c_color=color); await state.set_state(ContestFlow.button_text)
-    await cb.message.answer('3. Tugma matnini yuboring (1–20 ta so‘z):',reply_markup=CANCEL_KB); await cb.answer()
+
+@router.callback_query(F.data.startswith("ccolor:"))
+async def contest_color(cb: CallbackQuery, state: FSMContext):
+    color = cb.data.split(":")[1]
+    if color not in COLOR_LABELS:
+        return await cb.answer("Rang xato", show_alert=True)
+    await state.update_data(c_color=color)
+    await state.set_state(ContestFlow.button_text)
+    await cb.message.answer("3. Tugma matnini yuboring (1–20 ta so'z):", reply_markup=CANCEL_KB)
+    await cb.answer()
+
 
 @router.message(ContestFlow.button_text)
-async def contest_btntext(m:Message,state:FSMContext):
-    val=(m.text or '').strip()
-    if not 1<=len(val.split())<=20 or len(val)>50:return await m.answer('1–20 ta so‘z kiriting (tugma matni 50 belgidan oshmasin).',reply_markup=CANCEL_KB)
-    chans=await my_admin_channels(m.from_user.id)
-    if not chans:return await m.answer('Kanal topilmadi. Bot adminligini tekshiring.',reply_markup=CANCEL_KB)
-    await state.update_data(c_button=val[:64],c_channels=[{'id':c['id'],'title':c['title']} for c in chans[:20]])
-    kb=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=f"📣 {c['title']}",callback_data=f"cchannel:{c['id']}")] for c in chans[:20]]+[[InlineKeyboardButton(text=CANCEL_TEXT,callback_data='ccancel')]])
-    await state.set_state(ContestFlow.channel); await m.answer('4. Qaysi kanalda e’lon qilinsin?',reply_markup=kb)
+async def contest_btntext(m: Message, state: FSMContext):
+    val = (m.text or "").strip()
+    if not 1 <= len(val.split()) <= 20 or len(val) > 50:
+        return await m.answer("1–20 ta so'z kiriting (tugma matni 50 belgidan oshmasin).", reply_markup=CANCEL_KB)
+    chans = await my_admin_channels(m.from_user.id)
+    if not chans:
+        return await m.answer("Kanal topilmadi. Bot adminligini tekshiring.", reply_markup=CANCEL_KB)
+    await state.update_data(c_button=val[:64], c_channels=[{"id": c["id"], "title": c["title"]} for c in chans[:20]])
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"📣 {c['title']}", callback_data=f"cchannel:{c['id']}")] for c in chans[:20]
+    ] + [[InlineKeyboardButton(text=CANCEL_TEXT, callback_data="ccancel")]])
+    await state.set_state(ContestFlow.channel)
+    await m.answer("4. Qaysi kanalda e'lon qilinsin?", reply_markup=kb)
 
-@router.callback_query(F.data.startswith('cchannel:'))
-async def contest_channel(cb:CallbackQuery,state:FSMContext):
-    cid=int(cb.data.split(':')[1]); d=await state.get_data()
-    if cid not in [int(x['id']) for x in d.get('c_channels',[])]:return await cb.answer('Kanal tanlovi noto‘g‘ri',show_alert=True)
+
+@router.callback_query(F.data.startswith("cchannel:"))
+async def contest_channel(cb: CallbackQuery, state: FSMContext):
+    cid = int(cb.data.split(":")[1])
+    d = await state.get_data()
+    if cid not in [int(x["id"]) for x in d.get("c_channels", [])]:
+        return await cb.answer("Kanal tanlovi noto'g'ri", show_alert=True)
     try:
-        bm=await bot.get_chat_member(cid,BOT_ID); um=await bot.get_chat_member(cid,cb.from_user.id)
-        if bm.status not in ('administrator','creator') or um.status not in ('administrator','creator'):raise ValueError()
-        chat=await bot.get_chat(cid)
-    except Exception:return await cb.answer('Siz va bot kanalda admin bo‘lishingiz kerak.',show_alert=True)
-    await state.update_data(c_channel=cid,c_channel_title=chat.title); await state.set_state(ContestFlow.required)
-    await cb.message.answer('5. Majburiy kanallarni yuboring (@kanal yoki t.me havola, vergul bilan). Bo‘lmasa - yuboring:',reply_markup=CANCEL_KB); await cb.answer()
+        bm = await bot.get_chat_member(cid, BOT_ID)
+        um = await bot.get_chat_member(cid, cb.from_user.id)
+        if bm.status not in ("administrator", "creator") or um.status not in ("administrator", "creator"):
+            raise ValueError()
+        chat = await bot.get_chat(cid)
+    except Exception:
+        return await cb.answer("Siz va bot kanalda admin bo'lishingiz kerak.", show_alert=True)
+    await state.update_data(c_channel=cid, c_channel_title=chat.title)
+    await state.set_state(ContestFlow.required)
+    await cb.message.answer("5. Majburiy kanallarni yuboring (@kanal yoki t.me havola, vergul bilan). Bo'lmasa - yuboring:",
+                            reply_markup=CANCEL_KB)
+    await cb.answer()
+
 
 async def parse_extra_channels(raw):
-    if raw.strip()=='-':return []
-    out=[]
-    for v in [x.strip() for x in re.split(r'[,;\n]+',raw) if x.strip()][:10]:
-        target=v
-        if 't.me/' in v:target='@'+v.split('t.me/')[-1].strip('/').split('/')[0]
-        elif not v.startswith('@') and not v.lstrip('-').isdigit():target='@'+v
+    if raw.strip() == "-":
+        return []
+    out = []
+    for v in [x.strip() for x in re.split(r"[,;\n]+", raw) if x.strip()][:10]:
+        target = v
+        if "t.me/" in v:
+            target = "@" + v.split("t.me/")[-1].strip("/").split("/")[0]
+        elif not v.startswith("@") and not v.lstrip("-").isdigit():
+            target = "@" + v
         try:
-            chat=await bot.get_chat(target); bm=await bot.get_chat_member(chat.id,BOT_ID)
-            if bm.status not in ('administrator','creator'):raise ValueError()
-            out.append({'id':chat.id,'title':chat.title or target,'link':f"https://t.me/{chat.username}" if chat.username else v})
-        except Exception:raise ValueError(f'{v} kanalida bot admin emas yoki kanal topilmadi')
+            chat = await bot.get_chat(target)
+            bm = await bot.get_chat_member(chat.id, BOT_ID)
+            if bm.status not in ("administrator", "creator"):
+                raise ValueError()
+            out.append({"id": chat.id, "title": chat.title or target,
+                        "link": f"https://t.me/{chat.username}" if chat.username else v})
+        except Exception:
+            raise ValueError(f"{v} kanalida bot admin emas yoki kanal topilmadi")
     return out
 
-@router.message(ContestFlow.required)
-async def contest_required(m:Message,state:FSMContext):
-    try: req=await parse_extra_channels((m.text or '').strip())
-    except ValueError as e:return await m.answer('❌ '+str(e)+'. Qayta kiriting.',reply_markup=CANCEL_KB)
-    await state.update_data(c_required=req)
-    kb=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='👥 Ishtirokchilar soni',callback_data='cmode:count')],[InlineKeyboardButton(text='⏰ Vaqt',callback_data='cmode:time')],[InlineKeyboardButton(text=CANCEL_TEXT,callback_data='ccancel')]])
-    await m.answer('6. Konkurs tugash usulini tanlang:',reply_markup=kb)
 
-@router.callback_query(F.data.startswith('cmode:'))
-async def contest_mode(cb:CallbackQuery,state:FSMContext):
-    mode=cb.data.split(':')[1]
-    if mode not in ('count','time'):return await cb.answer('Xato',show_alert=True)
-    await state.update_data(c_mode=mode); await state.set_state(ContestFlow.finish_value)
-    prompt='Ishtirokchilar sonini kiriting (masalan 100):' if mode=='count' else 'Tugash vaqtini kiriting: kun.oy.yil soat:minut'
-    await cb.message.answer(prompt,reply_markup=CANCEL_KB); await cb.answer()
+@router.message(ContestFlow.required)
+async def contest_required(m: Message, state: FSMContext):
+    try:
+        req = await parse_extra_channels((m.text or "").strip())
+    except ValueError as e:
+        return await m.answer("❌ " + str(e) + ". Qayta kiriting.", reply_markup=CANCEL_KB)
+    await state.update_data(c_required=req)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="👥 Ishtirokchilar soni", callback_data="cmode:count")],
+        [InlineKeyboardButton(text="⏰ Vaqt", callback_data="cmode:time")],
+        [InlineKeyboardButton(text=CANCEL_TEXT, callback_data="ccancel")]])
+    await m.answer("6. Konkurs tugash usulini tanlang:", reply_markup=kb)
+
+
+@router.callback_query(F.data.startswith("cmode:"))
+async def contest_mode(cb: CallbackQuery, state: FSMContext):
+    mode = cb.data.split(":")[1]
+    if mode not in ("count", "time"):
+        return await cb.answer("Xato", show_alert=True)
+    await state.update_data(c_mode=mode)
+    await state.set_state(ContestFlow.finish_value)
+    prompt = ("Ishtirokchilar sonini kiriting (masalan 100):" if mode == "count"
+              else "Tugash vaqtini kiriting: kun.oy.yil soat:minut (masalan 25.12.2026 18:00)")
+    await cb.message.answer(prompt, reply_markup=CANCEL_KB)
+    await cb.answer()
+
 
 @router.message(ContestFlow.finish_value)
-async def contest_finish_value(m:Message,state:FSMContext):
-    d=await state.get_data(); raw=(m.text or '').strip()
-    if d['c_mode']=='count':
-        if not raw.isdigit() or not 1<=int(raw)<=90:return await m.answer('1 dan 90 gacha son kiriting.',reply_markup=CANCEL_KB)
-        end=None; maximum=int(raw)
+async def contest_finish_value(m: Message, state: FSMContext):
+    d = await state.get_data()
+    raw = (m.text or "").strip()
+    if d["c_mode"] == "count":
+        if not raw.isdigit() or not 1 <= int(raw) <= 90:
+            return await m.answer("1 dan 90 gacha son kiriting.", reply_markup=CANCEL_KB)
+        end = None
+        maximum = int(raw)
     else:
         try:
-            dt=datetime.strptime(raw,'%d.%m.%Y %H:%M').replace(tzinfo=TZ); end=int(dt.timestamp())
-            if end<=int(time.time()):raise ValueError()
-        except Exception:return await m.answer('Sana noto‘g‘ri yoki o‘tgan. Format: kun.oy.yil soat:minut',reply_markup=CANCEL_KB)
-        maximum=0
-    await state.update_data(c_end=end,c_max=maximum); d=await state.get_data()
-    req='\n'.join('• '+esc(x['title']) for x in d.get('c_required',[])) or '• Yo‘q'
-    finish=f"{maximum} ishtirokchi" if d['c_mode']=='count' else fmt_ts(end)
-    summary=(f"🧾 <b>KONKURSNI TASDIQLASH</b>\n\n📝 {esc(d['c_body'])}\n\n🎨 {COLOR_LABELS[d['c_color']]}\n🔘 {esc(d['c_button'])}\n📣 {esc(d['c_channel_title'])}\n📌 Majburiy kanallar:\n{req}\n🏁 Tugash: {finish}\n\nE’lon qilinsinmi?")
-    kb=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='✅ Tasdiqlash',callback_data='cconfirm:yes')],[InlineKeyboardButton(text='❌ Bekor qilish',callback_data='cconfirm:no')]])
-    await state.set_state(ContestFlow.confirm); await m.answer(summary,reply_markup=kb)
+            dt = datetime.strptime(raw, "%d.%m.%Y %H:%M").replace(tzinfo=TZ)
+            end = int(dt.timestamp())
+            if end <= int(time.time()):
+                raise ValueError()
+        except Exception:
+            return await m.answer("Sana noto'g'ri yoki o'tgan. Format: kun.oy.yil soat:minut", reply_markup=CANCEL_KB)
+        maximum = 0
+    await state.update_data(c_end=end, c_max=maximum)
+    d = await state.get_data()
+    req = "\n".join("• " + esc(x["title"]) for x in d.get("c_required", [])) or "• Yo'q"
+    finish = f"{maximum} ishtirokchi" if d["c_mode"] == "count" else fmt_ts(end)
+    summary = (f"🧾 <b>KONKURSNI TASDIQLASH</b>\n\n📝 {esc(d['c_body'])}\n\n🎨 {COLOR_LABELS[d['c_color']]}\n"
+               f"🔘 {esc(d['c_button'])}\n📣 {esc(d['c_channel_title'])}\n📌 Majburiy kanallar:\n{req}\n"
+               f"🏁 Tugash: {finish}\n\nE'lon qilinsinmi?")
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✅ Tasdiqlash", callback_data="cconfirm:yes")],
+        [InlineKeyboardButton(text="❌ Bekor qilish", callback_data="cconfirm:no")]])
+    await state.set_state(ContestFlow.confirm)
+    await m.answer(summary, reply_markup=kb)
 
-@router.callback_query(F.data.startswith('cconfirm:'))
-async def contest_confirm(cb:CallbackQuery,state:FSMContext):
-    if cb.data.endswith(':no'):
-        await state.clear(); u=await get_user(cb.from_user.id); await cb.message.answer('❎ Konkurs bekor qilindi.',reply_markup=menu_kb(u['lang'] if u else 'uz',cb.from_user.id)); return await cb.answer()
-    d=await state.get_data()
+
+@router.callback_query(F.data.startswith("cconfirm:"))
+async def contest_confirm(cb: CallbackQuery, state: FSMContext):
+    if cb.data.endswith(":no"):
+        await state.clear()
+        u = await get_user(cb.from_user.id)
+        await cb.message.answer("❎ Konkurs bekor qilindi.", reply_markup=menu_kb(u["lang"] if u else "uz", cb.from_user.id))
+        return await cb.answer()
+    d = await state.get_data()
+    pid = None
     try:
-        import json
-        now=int(time.time())
-        pid=await ex("INSERT INTO battles(kind,channel_id,title,prize,winners,creator_id,created_at,ends_at,status,button_text,button_color,finish_mode,max_participants,required_channels) VALUES('contest',?,?,?,?,?,?,?,?,?,?,?,?,?)",(d['c_channel'],d['c_body'],'',1,cb.from_user.id,now,d.get('c_end'),'active',d['c_button'],d['c_color'],d['c_mode'],d['c_max'],json.dumps(d.get('c_required',[]),ensure_ascii=False)))
-        txt,kb=await render_post(pid); msg=await bot.send_message(d['c_channel'],txt,reply_markup=kb)
-        await ex('UPDATE battles SET message_id=? WHERE id=?',(msg.message_id,pid)); await state.clear()
-        u=await get_user(cb.from_user.id); await cb.message.answer('✅ Konkurs kanalda e’lon qilindi!',reply_markup=menu_kb(u['lang'] if u else 'uz',cb.from_user.id)); await cb.answer('Tayyor!')
+        now = int(time.time())
+        pid = await ex(
+            "INSERT INTO battles(kind,channel_id,title,prize,winners,creator_id,created_at,ends_at,status,"
+            "button_text,button_color,finish_mode,max_participants,required_channels) "
+            "VALUES('contest',?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (d["c_channel"], d["c_body"], "", 1, cb.from_user.id, now, d.get("c_end"), "active",
+             d["c_button"], d["c_color"], d["c_mode"], d["c_max"],
+             json.dumps(d.get("c_required", []), ensure_ascii=False)))
+        txt, kb = await render_post(pid)
+        msg = await bot.send_message(d["c_channel"], txt, reply_markup=kb)
+        await ex("UPDATE battles SET message_id=? WHERE id=?", (msg.message_id, pid))
+        await state.clear()
+        u = await get_user(cb.from_user.id)
+        await cb.message.answer("✅ Konkurs kanalda e'lon qilindi!", reply_markup=menu_kb(u["lang"] if u else "uz", cb.from_user.id))
+        await cb.answer("Tayyor!")
     except Exception as e:
-        log.exception('contest publish: %s',e)
-        if 'pid' in locals():await ex('DELETE FROM battles WHERE id=?',(pid,))
-        await cb.answer('E’lon qilib bo‘lmadi. Bot adminligini tekshiring.',show_alert=True)
+        log.exception("contest publish: %s", e)
+        if pid:
+            await ex("DELETE FROM battles WHERE id=?", (pid,))
+        await cb.answer("E'lon qilib bo'lmadi. Bot adminligini tekshiring.", show_alert=True)
 
-@router.callback_query(F.data=='ccancel')
-async def contest_cancel(cb:CallbackQuery,state:FSMContext):
-    await state.clear(); u=await get_user(cb.from_user.id); await cb.message.answer('❎ Bekor qilindi.',reply_markup=menu_kb(u['lang'] if u else 'uz',cb.from_user.id)); await cb.answer()
+
+@router.callback_query(F.data == "ccancel")
+async def contest_cancel(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    u = await get_user(cb.from_user.id)
+    await cb.message.answer("❎ Bekor qilindi.", reply_markup=menu_kb(u["lang"] if u else "uz", cb.from_user.id))
+    await cb.answer()
+
 
 @router.callback_query(F.data.startswith("pick:"))
 async def cb_pick(cb: CallbackQuery, state: FSMContext):
@@ -1496,70 +1758,6 @@ async def cb_join(cb: CallbackQuery):
         pass
 
 
-async def vote_from_start(m: Message, pid: int, cand: int):
-    """Ovoz berishni botdagi /start=vote_<poll>_<candidate> orqali bajaradi."""
-    b = await one("SELECT * FROM battles WHERE id=?", (pid,))
-    if not b or b["status"] != "active":
-        return await m.answer("🏁 Bu ovoz berish yakunlangan.")
-    if b["ends_at"] and b["ends_at"] <= time.time():
-        await finish_poll(pid)
-        return await m.answer("🏁 Ovoz berish vaqti tugagan.")
-    uid = m.from_user.id
-    c = await one("SELECT * FROM entrants WHERE poll_id=? AND user_id=?", (pid, cand))
-    if not c:
-        return await m.answer("❌ Bu ishtirokchi konkursda topilmadi yoki ro'yxatdan chiqarilgan.")
-    if cand == uid:
-        return await m.answer("❌ O'zingizga ovoz bera olmaysiz.")
-    miss = await missing_for_poll(uid, b["channel_id"], pid)
-    if miss:
-        return await m.answer(
-            "📢 Ovoz berish uchun avval quyidagi kanallarga obuna bo'ling:\n• "
-            + "\n• ".join(esc(x) for x in miss)
-            + "\n\nObuna bo'lgach, konkurs postidagi shu ishtirokchi tugmasini yana bosing.")
-    if await one("SELECT 1 FROM ballots WHERE poll_id=? AND voter_id=? AND valid=1", (pid, uid)):
-        return await m.answer("ℹ️ Siz bu konkursda avval ovoz bergansiz.")
-    await ensure_user(m.from_user)
-    await ex("INSERT INTO ballots(poll_id,voter_id,cand_id,ts,valid) VALUES(?,?,?,?,1) "
-             "ON CONFLICT(poll_id,voter_id) DO UPDATE SET cand_id=excluded.cand_id, "
-             "ts=excluded.ts, valid=1",
-             (pid, uid, cand, int(time.time())))
-    dirty.add(pid)
-    await m.answer(
-        f"✅ Ovozingiz qabul qilindi!\n\nSiz {uname(c, True)} uchun ovoz berdingiz.\n"
-        "Rahmat! 🗳")
-
-
-@router.callback_query(F.data.startswith("v:"))
-async def cb_vote(cb: CallbackQuery):
-    _, pid, cand = cb.data.split(":")
-    pid, cand = int(pid), int(cand)
-    b = await one("SELECT * FROM battles WHERE id=?", (pid,))
-    if not b or b["status"] != "active":
-        return await cb.answer("🏁 Ovoz berish yakunlangan.", show_alert=True)
-    if b["ends_at"] and b["ends_at"] <= time.time():
-        await finish_poll(pid)
-        return await cb.answer("🏁 Vaqt tugagan.", show_alert=True)
-    uid = cb.from_user.id
-    c = await one("SELECT * FROM entrants WHERE poll_id=? AND user_id=?", (pid, cand))
-    if not c:
-        return await cb.answer("Bu ishtirokchi endi ro'yxatda yo'q.", show_alert=True)
-    if cand == uid:
-        return await cb.answer("O'zingizga ovoz bera olmaysiz!", show_alert=True)
-    miss = await missing_for_poll(uid, b["channel_id"], pid)
-    if miss:
-        return await cb.answer(("📢 Ovoz berish uchun obuna bo'ling: " + ", ".join(miss))[:190], show_alert=True)
-    if await one("SELECT 1 FROM ballots WHERE poll_id=? AND voter_id=? AND valid=1", (pid, uid)):
-        return await cb.answer("Siz allaqachon ovoz bergansiz ✅", show_alert=True)
-    await ensure_user(cb.from_user)
-    await ex("INSERT INTO ballots(poll_id,voter_id,cand_id,ts,valid) VALUES(?,?,?,?,1) "
-             "ON CONFLICT(poll_id,voter_id) DO UPDATE SET cand_id=excluded.cand_id, "
-             "ts=excluded.ts, valid=1",
-             (pid, uid, cand, int(time.time())))
-    dirty.add(pid)
-    await cb.answer(f"✅ Ovoz qabul qilindi: {uname(c, True)}\n"
-                    "⚠️ Kanaldan chiqsangiz ovozingiz hisobga olinmaydi!", show_alert=True)
-
-
 @router.callback_query(F.data.startswith("res:"))
 async def cb_results(cb: CallbackQuery):
     pid = int(cb.data.split(":")[1])
@@ -1626,7 +1824,6 @@ async def on_member(ev: ChatMemberUpdated):
     cid = ev.chat.id
     global_required = bool(await one("SELECT 1 FROM required_channels WHERE chat_id=?", (cid,)))
     polls = await many("SELECT id, channel_id, required_channels FROM battles WHERE status='active'")
-    import json
     affected = []
     for p in polls:
         required_here = p["channel_id"] == cid or global_required
@@ -1671,7 +1868,8 @@ async def on_hashtag(post: Message):
         except Exception:
             pass
         try:
-            await bot.send_message(post.chat.id,
+            await bot.send_message(
+                post.chat.id,
                 f"⚠️ Bu kanalda allaqachon faol battle mavjud (#{existing['id']}). Avval uni yakunlang.")
         except Exception:
             pass
@@ -1723,6 +1921,7 @@ async def adm_home(cb: CallbackQuery, state: FSMContext):
 # ---------------------------------------------------------- statistika
 PNAMES = {"d": "Bugun", "w": "Shu hafta", "m": "Shu oy", "y": "Shu yil", "a": "Jami"}
 
+
 async def stats_text(p=None):
     """Barcha davrlar bo'yicha statistika: har bir ko'rsatkich alohida qatorda."""
     allu = await scalar("SELECT COUNT(*) FROM users")
@@ -1770,12 +1969,13 @@ async def stats_text(p=None):
     if not top:
         lines.append("— Hozircha ma'lumot yo'q")
     for i, r in enumerate(top):
-        medal = MEDALS[i] if i < 3 else f"{i+1}."
+        medal = MEDALS[i] if i < 3 else f"{i + 1}."
         lines.append(f"{medal} {esc(r['title'])}")
         lines.append(f"   ⚔️ Battle: <b>{r['b']}</b>")
         lines.append(f"   🏆 Konkurs: <b>{r['k']}</b>")
         lines.append(f"   📌 Jami: <b>{r['t']}</b>")
     return "\n".join(lines)
+
 
 def stats_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
@@ -1783,10 +1983,12 @@ def stats_kb():
         BACK,
     ])
 
+
 @router.callback_query(F.data == "adm:stats", IsAdmin())
 async def adm_stats(cb: CallbackQuery):
     await show(cb, await stats_text(), stats_kb())
     await cb.answer()
+
 
 @router.callback_query(F.data.startswith("st:"), IsAdmin())
 async def adm_stats_p(cb: CallbackQuery):
@@ -2066,7 +2268,6 @@ async def adm_quiz_add(cb: CallbackQuery, state: FSMContext):
 
 @router.message(AdminFlow.quiz_new, IsAdmin())
 async def quiz_new(m: Message, state: FSMContext):
-    import json
     parts = [p.strip() for p in (m.text or "").split("|")]
     if len(parts) < 4 or not parts[-1].isdigit():
         return await m.answer("❗ Format: Savol | A | B | C | D | raqam")
@@ -2255,6 +2456,7 @@ async def main():
     await start_web()
     asyncio.create_task(refresher())
     asyncio.create_task(finisher())
+    asyncio.create_task(verifier())      # ovoz beruvchilar obunasini davriy tekshirish
     await bot.delete_webhook(drop_pending_updates=True)
     log.info("Bot ishga tushdi: @%s", BOT_USERNAME)
     await dp.start_polling(
