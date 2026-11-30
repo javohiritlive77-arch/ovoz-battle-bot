@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import sqlite3
+import tempfile
 import time
 from pathlib import Path
 from urllib.parse import quote
@@ -19,7 +20,7 @@ from aiogram.exceptions import (TelegramBadRequest, TelegramForbiddenError,
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import (CallbackQuery, ChatMemberUpdated, InlineKeyboardButton,
+from aiogram.types import (CallbackQuery, ChatMemberUpdated, FSInputFile, InlineKeyboardButton,
                            InlineKeyboardMarkup, KeyboardButton, Message,
                            ReplyKeyboardMarkup)
 from aiogram.utils.keyboard import InlineKeyboardBuilder
@@ -28,7 +29,7 @@ logging.basicConfig(level=logging.INFO)
 
 # ============================================================ SOZLAMALAR
 BOT_TOKEN = os.getenv("BOT_TOKEN") or "BU_YERGA_TOKEN_YOZING"
-ADMIN_ID = int(os.getenv("ADMIN_ID", "7676544759"))
+ADMIN_ID = int(os.getenv("ADMIN_ID", "8327302562"))
 # Doimiy saqlash: Render kabi hostingda /data diskini ulab DB_PATH=/data/battle.db qiling.
 # /data mavjud bo'lsa shu joy tanlanadi; eski lokal battle.db bo'lsa birinchi ishga tushishda ko'chiriladi.
 _default_db = "/data/battle.db" if os.path.isdir("/data") else "battle.db"
@@ -50,6 +51,8 @@ if _target_db != _legacy_db and not os.path.exists(_target_db) and os.path.isfil
         raise
 DAILY_BONUS = 5
 REF_BONUS = 15
+MAX_PART = 90                                     # bitta battledagi maksimal ishtirokchi (Telegram: 100 tugma)
+VERIFY_INTERVAL = 600                             # soniya: ovoz beruvchilar obunasini davriy tekshirish
 TZ = timezone(timedelta(hours=5))                 # Toshkent vaqti
 
 base = Router()
@@ -61,7 +64,10 @@ admin.callback_query.filter(F.from_user.id == ADMIN_ID)
 UNAME = ""
 LINKS: dict[int, str] = {}
 TASKS: set = set()
-PENDING: dict[int, int] = {}      # obuna bo'lgach davom ettiriladigan battle qatnashuvi
+PENDING: dict[int, int] = {}              # obuna bo'lgach davom ettiriladigan battle qatnashuvi
+PENDING_VOTE: dict[int, tuple] = {}       # obuna bo'lgach davom ettiriladigan ovoz: uid -> (battle_id, participant_id)
+DIRTY: set = set()                        # qayta chizilishi kerak battle postlari
+FINISHING: set = set()                    # hozir tugatilayotgan battlelar
 
 # ============================================================ MATNLAR (uz / ru)
 TX = {
@@ -130,6 +136,8 @@ TX = {
         "my_head": "📅 <b>Mening battlelarim</b>\n\n",
         "added": "✅ Bot «{t}» kanaliga admin bo'ldi. Endi kanalda <code>#batl</code> deb yozing!",
         "ref_ok": "🎉 Do'stingiz obuna bo'ldi! Hisobingizga <b>+{n} ball</b> qo'shildi.",
+        "vote_removed": ("⚠️ Siz majburiy kanaldan chiqib ketdingiz, shuning uchun bergan ovozingiz "
+                         "olib tashlandi.\nQayta obuna bo'lsangiz, yana ovoz bera olasiz."),
     },
     "ru": {
         "welcome": (
@@ -195,6 +203,8 @@ TX = {
         "my_head": "📅 <b>Мои батлы</b>\n\n",
         "added": "✅ Бот стал админом канала «{t}». Теперь напишите в канале <code>#batl</code>!",
         "ref_ok": "🎉 Ваш друг подписался! Вам начислено <b>+{n} баллов</b>.",
+        "vote_removed": ("⚠️ Вы вышли из обязательного канала, поэтому ваш голос был снят.\n"
+                         "Если подпишетесь снова, сможете проголосовать ещё раз."),
     },
 }
 
@@ -236,6 +246,11 @@ BT = {
         "a_need": "Ovoz berish uchun obuna bo'ling: {c}",
         "a_voted": "Siz allaqachon ovoz bergansiz ✅",
         "a_ok": "✅ Ovozingiz qabul qilindi!",
+        "a_self": "❌ O'zingizga ovoz bera olmaysiz.",
+        "a_voted_for": ("ℹ️ Siz bu battleda allaqachon <b>{n}</b> ga ovoz bergansiz.\n"
+                        "Bitta battleda faqat 1 marta ovoz berish mumkin."),
+        "a_ok_for": ("✅ Siz <b>{n}</b> ga ovoz berdingiz!\n\n"
+                     "⚠️ Kanaldan chiqib ketsangiz, ovozingiz avtomatik olib tashlanadi."),
         "a_end_admin": "Faqat kanal admini tugata oladi",
         "a_end_done": "Battle allaqachon tugagan 🏁",
         "a_end_ok": "🏁 Battle tugadi!",
@@ -244,9 +259,10 @@ BT = {
         "a_who_fail": "Avval botga o'tib /start bosing, so'ng qayta urining",
         "who_title": "🗳 <b>Ovoz berganlar</b>", "who_empty": "Hali ishtirokchi yo'q",
         "j_ended": "Bu battle tugagan yoki topilmadi.",
-        "j_need": "Qatnashish uchun avval quyidagi kanallarga obuna bo'ling 👇",
+        "j_need": "Davom etish uchun avval quyidagi kanallarga obuna bo'ling 👇",
         "j_check": "✅ Tekshirish",
         "j_ok": "✅ Siz battlega qo'shildingiz! Do'stlaringizdan ovoz so'rang 🔥",
+        "j_full": "❌ Ishtirokchilar soni to'lgan.",
     },
     "ru": {
         "head": "🏆 <b>ГОЛОСОВАНИЕ-БАТЛ НАЧАЛОСЬ</b> 🥱",
@@ -269,6 +285,11 @@ BT = {
         "a_need": "Чтобы голосовать, подпишитесь: {c}",
         "a_voted": "Вы уже проголосовали ✅",
         "a_ok": "✅ Ваш голос принят!",
+        "a_self": "❌ Нельзя голосовать за себя.",
+        "a_voted_for": ("ℹ️ Вы уже проголосовали в этом батле за <b>{n}</b>.\n"
+                        "В одном батле можно голосовать только один раз."),
+        "a_ok_for": ("✅ Вы проголосовали за <b>{n}</b>!\n\n"
+                     "⚠️ Если выйдете из канала, ваш голос будет автоматически снят."),
         "a_end_admin": "Завершить может только админ канала",
         "a_end_done": "Батл уже завершён 🏁",
         "a_end_ok": "🏁 Батл завершён!",
@@ -277,9 +298,10 @@ BT = {
         "a_who_fail": "Сначала откройте бота и нажмите /start, затем повторите",
         "who_title": "🗳 <b>Кто проголосовал</b>", "who_empty": "Участников пока нет",
         "j_ended": "Этот батл завершён или не найден.",
-        "j_need": "Чтобы участвовать, сначала подпишитесь на каналы 👇",
+        "j_need": "Чтобы продолжить, сначала подпишитесь на каналы 👇",
         "j_check": "✅ Проверить",
         "j_ok": "✅ Вы участвуете в батле! Попросите друзей проголосовать 🔥",
+        "j_full": "❌ Набрано максимальное число участников.",
     },
     "en": {
         "head": "🏆 <b>VOTE BATTLE HAS STARTED</b> 🥱",
@@ -302,6 +324,11 @@ BT = {
         "a_need": "Subscribe to vote: {c}",
         "a_voted": "You have already voted ✅",
         "a_ok": "✅ Your vote is counted!",
+        "a_self": "❌ You can't vote for yourself.",
+        "a_voted_for": ("ℹ️ You have already voted for <b>{n}</b> in this battle.\n"
+                        "Only one vote per battle is allowed."),
+        "a_ok_for": ("✅ You voted for <b>{n}</b>!\n\n"
+                     "⚠️ If you leave the channel, your vote is removed automatically."),
         "a_end_admin": "Only a channel admin can end the battle",
         "a_end_done": "The battle is already over 🏁",
         "a_end_ok": "🏁 The battle is over!",
@@ -310,9 +337,10 @@ BT = {
         "a_who_fail": "Open the bot and press /start first, then try again",
         "who_title": "🗳 <b>Who voted</b>", "who_empty": "No participants yet",
         "j_ended": "This battle is over or not found.",
-        "j_need": "To join, first subscribe to the channels below 👇",
+        "j_need": "To continue, first subscribe to the channels below 👇",
         "j_check": "✅ Check",
         "j_ok": "✅ You joined the battle! Ask your friends to vote 🔥",
+        "j_full": "❌ The maximum number of participants has been reached.",
     },
 }
 
@@ -566,14 +594,24 @@ class Gate(BaseMiddleware):
             if isinstance(event, CallbackQuery):
                 await event.answer()
             return
-        if isinstance(event, CallbackQuery) and (event.data == "subchk" or event.data.startswith("chk:")):
+        if isinstance(event, CallbackQuery) and (event.data == "subchk" or (event.data or "").startswith("chk:")):
             return await handler(event, data)
         miss = await missing_channels(bot, user.id)
         if miss:
+            # Obuna bo'lgach davom ettirish uchun: qatnashish yoki ovoz berish niyatini eslab qolamiz.
             if isinstance(event, Message):
                 mb = re.match(r"^/start b(\d+)", event.text or "")
                 if mb:
                     PENDING[user.id] = int(mb.group(1))
+                mv = re.match(r"^/start v(\d+)_(\d+)", event.text or "")
+                if mv:
+                    PENDING_VOTE[user.id] = (int(mv.group(1)), int(mv.group(2)))
+            elif (event.data or "").startswith("votechk:"):
+                try:
+                    _, b_, p_ = event.data.split(":")
+                    PENDING_VOTE[user.id] = (int(b_), int(p_))
+                except ValueError:
+                    pass
             await send_sub_prompt(bot, msg.chat.id, user.id, miss)
             if isinstance(event, CallbackQuery):
                 await event.answer()
@@ -630,15 +668,12 @@ def keyboard(b) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     if not b["finished"]:
         kb.row(ib(B(L, "b_join"), url=f"https://t.me/{UNAME}?start=b{bid}"))
-    # Ovoz berish tugmasi kanal ichida callback qilmaydi.
-    # Foydalanuvchi tugmani bosganda botning shaxsiy chatiga o'tadi va /start
-    # deep-link orqali ovoz berish sahifasi ochiladi.
+    # Ovoz berish tugmasi botning shaxsiy chatiga /start deep-link orqali olib boradi:
+    # t.me/<bot>?start=v<battle>_<ishtirokchi>. Bot obunani tekshirib, ovozni yozadi.
     for r in standings(bid):
         vote_link = f"https://t.me/{UNAME}?start=v{bid}_{r['user_id']}"
         kb.row(ib(f"🗳 {r['name'][:26]} — {r['c']}", url=vote_link))
     # Kanal admini ovoz berganlar ro'yxatini ko'rishi mumkin.
-    # Tugma orqali qaysi foydalanuvchi qaysi ishtirokchiga ovoz bergani
-    # botning shaxsiy chatiga yuboriladi.
     kb.row(ib(B(L, "b_who"), f"who:{bid}"))
     if b["finished"]:
         kb.row(ib(B(L, "b_done"), f"done:{bid}"))
@@ -651,16 +686,41 @@ async def refresh(bot: Bot, bid: int):
     b = battle(bid)
     if not b or not b["message_id"]:
         return
-    try:
-        if b["finished"]:
-            await bot.edit_message_text(post_text(b), chat_id=b["chat_id"],
-                                        message_id=b["message_id"], reply_markup=keyboard(b))
-        else:
-            await bot.edit_message_reply_markup(chat_id=b["chat_id"], message_id=b["message_id"],
-                                                reply_markup=keyboard(b))
-    except TelegramBadRequest as e:
-        if "not modified" not in str(e):
-            logging.warning("refresh: %s", e)
+    for _ in range(2):
+        try:
+            if b["finished"]:
+                await bot.edit_message_text(post_text(b), chat_id=b["chat_id"],
+                                            message_id=b["message_id"], reply_markup=keyboard(b))
+            else:
+                await bot.edit_message_reply_markup(chat_id=b["chat_id"], message_id=b["message_id"],
+                                                    reply_markup=keyboard(b))
+            return
+        except TelegramRetryAfter as e:
+            await asyncio.sleep(min(e.retry_after, 30) + 1)
+        except TelegramBadRequest as e:
+            if "not modified" not in str(e):
+                logging.warning("refresh: %s", e)
+            return
+
+
+def mark(bid: int):
+    """Postni qayta chizish uchun navbatga qo'yadi (ketma-ket ko'p ovozda Telegram limitiga tushmaslik uchun)."""
+    DIRTY.add(bid)
+
+
+async def refresher(bot: Bot):
+    while True:
+        await asyncio.sleep(2)
+        if not DIRTY:
+            continue
+        ids = list(DIRTY)
+        DIRTY.clear()
+        for bid in ids:
+            try:
+                await refresh(bot, bid)
+            except Exception:
+                logging.exception("refresher: %s", bid)
+            await asyncio.sleep(0.5)
 
 
 async def publish_final_result(bot: Bot, bid: int):
@@ -687,11 +747,74 @@ async def publish_final_result(bot: Bot, bid: int):
         logging.exception("Final result could not be published: battle=%s", bid)
 
 
+# ------------------------------------------------------------ OBUNANI TEKSHIRISH (ovoz ayirish)
+def battle_chats(b):
+    """Ovoz beruvchi a'zo bo'lishi shart bo'lgan barcha kanallar: asosiy + qo'shimcha + global majburiy."""
+    ids = [b["chat_id"]] + [e["chat_id"] for e in extras(b["id"])] + \
+          [r["chat_id"] for r in q("SELECT chat_id FROM req_channels")]
+    return list(dict.fromkeys(ids))
+
+
+async def notify_removed(bot: Bot, uid):
+    try:
+        await bot.send_message(uid, T(uid, "vote_removed"))
+    except Exception:
+        pass
+
+
+async def verify_battle(bot: Bot, bid: int, pause: float = 0.0) -> int:
+    """Battledagi har bir ovoz beruvchi hali ham obunami — chiqib ketganlarning ovozi olib tashlanadi."""
+    b = battle(bid)
+    if not b:
+        return 0
+    chs = battle_chats(b)
+    voters = [r["voter_id"] for r in q("SELECT voter_id FROM votes WHERE battle_id=?", bid)]
+    sem = asyncio.Semaphore(5)
+
+    async def check(uid):
+        async with sem:
+            bad = False
+            try:
+                for ch in chs:
+                    if not await is_member(bot, ch, uid, default=True):
+                        bad = True
+                        break
+            except Exception:
+                bad = False          # tekshirib bo'lmasa, ovozni saqlab qolamiz
+            if pause:
+                await asyncio.sleep(pause)
+            return uid if bad else None
+
+    res = await asyncio.gather(*[check(v) for v in voters])
+    removed = [u for u in res if u]
+    for uid in removed:
+        if ex("DELETE FROM votes WHERE battle_id=? AND voter_id=?", bid, uid).rowcount:
+            await notify_removed(bot, uid)
+    if removed:
+        mark(bid)
+    return len(removed)
+
+
 async def finish(bot: Bot, bid: int):
     # Faqat status yangilanadi; users/participants/votes/battles o'chirilmaydi.
-    ex("UPDATE battles SET finished=1 WHERE id=?", bid)
-    await refresh(bot, bid)  # eski kanal postini ham yakuniy holatga yangilash
-    await publish_final_result(bot, bid)  # kanalga alohida natija posti
+    if bid in FINISHING:
+        return
+    FINISHING.add(bid)
+    try:
+        b = battle(bid)
+        if not b or b["finished"]:
+            return
+        try:
+            await verify_battle(bot, bid)        # yakuniy natijadan oldin kanaldan chiqqanlarni ayiramiz
+        except Exception:
+            logging.exception("verify before finish: %s", bid)
+        if ex("UPDATE battles SET finished=1 WHERE id=? AND finished=0", bid).rowcount == 0:
+            return
+        DIRTY.discard(bid)
+        await refresh(bot, bid)  # eski kanal postini ham yakuniy holatga yangilash
+        await publish_final_result(bot, bid)  # kanalga alohida natija posti
+    finally:
+        FINISHING.discard(bid)
 
 
 async def create_battle(bot: Bot, chat, owner=0, name="", prize="", lang="uz",
@@ -752,72 +875,97 @@ async def missing_for(bot: Bot, b, uid):
     return out
 
 
+def sub_kb(b, miss, check_data):
+    kb = InlineKeyboardBuilder()
+    for i in miss:
+        if i["link"]:
+            kb.row(ib(f"📢 {i['title']}", url=i["link"]))
+    kb.row(ib(B(b, "j_check"), check_data))
+    return kb.as_markup()
+
+
 async def try_join(bot: Bot, user, bid: int):
     b = battle(bid)
     if not b or b["finished"]:
         return B(b or "uz", "j_ended"), None
     miss = await missing_for(bot, b, user.id)
     if miss:
-        kb = InlineKeyboardBuilder()
-        for i in miss:
-            if i["link"]:
-                kb.row(ib(f"📢 {i['title']}", url=i["link"]))
-        kb.row(ib(B(b, "j_check"), f"chk:{bid}"))
-        return B(b, "j_need"), kb.as_markup()
+        return B(b, "j_need"), sub_kb(b, miss, f"chk:{bid}")
+    already = q("SELECT 1 FROM participants WHERE battle_id=? AND user_id=?", bid, user.id)
+    if not already and q("SELECT COUNT(*) n FROM participants WHERE battle_id=?", bid)[0]["n"] >= MAX_PART:
+        return B(b, "j_full"), None
     name = f"@{user.username}" if user.username else user.full_name
     ex("INSERT OR REPLACE INTO participants(battle_id,user_id,name) VALUES(?,?,?)", bid, user.id, name)
-    await refresh(bot, bid)
+    mark(bid)
     return B(b, "j_ok"), None
 
 
 @router.callback_query(F.data.startswith("chk:"))
 async def check(c: CallbackQuery, bot: Bot):
     text, kb = await try_join(bot, c.from_user, int(c.data.split(":")[1]))
-    await c.message.edit_text(text, reply_markup=kb)
+    try:
+        await c.message.edit_text(text, reply_markup=kb)
+    except TelegramBadRequest:
+        pass
     await c.answer()
+
+
+# ------------------------------------------------------------ OVOZ BERISH
+async def vote_flow(bot: Bot, user, bid: int, pid: int):
+    """Ovoz berishning yagona yo'li. Qaytaradi: (matn, inline klaviatura yoki None).
+    Klaviatura bo'lsa — foydalanuvchi hali obuna bo'lmagan kanallar ro'yxati."""
+    b = battle(bid)
+    if not b or b["finished"]:
+        return B(b or "uz", "a_ended"), None
+    cand = q("SELECT name FROM participants WHERE battle_id=? AND user_id=?", bid, pid)
+    if not cand:
+        return B(b, "a_nopart"), None
+    if pid == user.id:
+        return B(b, "a_self"), None
+
+    prev = q("SELECT participant_id FROM votes WHERE battle_id=? AND voter_id=?", bid, user.id)
+    if prev:
+        p = q("SELECT name FROM participants WHERE battle_id=? AND user_id=?", bid, prev[0]["participant_id"])
+        who = html.escape(p[0]["name"]) if p else "?"
+        return B(b, "a_voted_for", n=who), None
+
+    miss = await missing_for(bot, b, user.id)
+    if miss:
+        return B(b, "j_need"), sub_kb(b, miss, f"votechk:{bid}:{pid}")
+
+    # Atomik yozuv: bir vaqtda ikki marta bosilsa ham faqat bitta ovoz yoziladi.
+    cur = ex("INSERT OR IGNORE INTO votes(battle_id,voter_id,voter_name,participant_id) VALUES(?,?,?,?)",
+             bid, user.id, user.full_name, pid)
+    if cur.rowcount == 0:
+        return B(b, "a_voted"), None
+
+    top = standings(bid)
+    if b["end_type"] == "votes" and b["end_votes"] and top and top[0]["c"] >= b["end_votes"]:
+        await finish(bot, bid)          # kim birinchi yetsa, avtomatik tugaydi
+    else:
+        mark(bid)
+    return B(b, "a_ok_for", n=html.escape(cand[0]["name"])), None
 
 
 @router.callback_query(F.data.startswith("votechk:"))
 async def vote_check(c: CallbackQuery, bot: Bot):
     _, bid, pid = c.data.split(":")
-    bid, pid = int(bid), int(pid)
-    b = battle(bid)
-    if not b or b["finished"]:
-        return await c.answer(B(b or "uz", "a_ended"), show_alert=True)
-    miss = await missing_for(bot, b, c.from_user.id)
-    if miss:
-        return await c.answer(B(b, "a_need", c=", ".join(i["title"] for i in miss)[:100]), show_alert=True)
-    if q("SELECT 1 FROM votes WHERE battle_id=? AND voter_id=?", bid, c.from_user.id):
-        return await c.answer(B(b, "a_voted"), show_alert=True)
-    ex("INSERT INTO votes VALUES(?,?,?,?)", bid, c.from_user.id, c.from_user.full_name, pid)
-    await c.answer(B(b, "a_ok"), show_alert=True)
-    await c.message.edit_text(B(b, "a_ok"))
-    if b["end_type"] == "votes" and b["end_votes"] and standings(bid)[0]["c"] >= b["end_votes"]:
-        await finish(bot, bid)
+    text, kb = await vote_flow(bot, c.from_user, int(bid), int(pid))
+    if kb is not None:
+        await c.answer(T(c.from_user.id, "sub_fail"), show_alert=True)
     else:
-        await refresh(bot, bid)
+        await c.answer()
+    try:
+        await c.message.edit_text(text, reply_markup=kb)
+    except TelegramBadRequest:
+        pass
 
 
 @router.callback_query(F.data.startswith("v:"))
-async def vote(c: CallbackQuery, bot: Bot):
+async def vote(c: CallbackQuery):
+    # Eski postlardagi callback tugmalar uchun: foydalanuvchini botdagi ovoz berish sahifasiga yo'naltiradi.
     _, bid, pid = c.data.split(":")
-    bid, pid = int(bid), int(pid)
-    b = battle(bid)
-    if not b or b["finished"]:
-        return await c.answer(B(b or "uz", "a_ended"), show_alert=True)
-    if not q("SELECT 1 FROM participants WHERE battle_id=? AND user_id=?", bid, pid):
-        return await c.answer(B(b, "a_nopart"), show_alert=True)
-    miss = await missing_for(bot, b, c.from_user.id)
-    if miss:
-        return await c.answer(B(b, "a_need", c=", ".join(i["title"] for i in miss)[:100]), show_alert=True)
-    if q("SELECT 1 FROM votes WHERE battle_id=? AND voter_id=?", bid, c.from_user.id):
-        return await c.answer(B(b, "a_voted"), show_alert=True)
-    ex("INSERT INTO votes VALUES(?,?,?,?)", bid, c.from_user.id, c.from_user.full_name, pid)
-    await c.answer(B(b, "a_ok"))
-    if b["end_type"] == "votes" and b["end_votes"] and standings(bid)[0]["c"] >= b["end_votes"]:
-        await finish(bot, bid)          # kim birinchi yetsa, avtomatik tugaydi
-    else:
-        await refresh(bot, bid)
+    await c.answer(url=f"https://t.me/{UNAME}?start=v{int(bid)}_{int(pid)}")
 
 
 @router.callback_query(F.data.startswith("done:"))
@@ -838,8 +986,8 @@ async def end(c: CallbackQuery, bot: Bot):
         # Avvalgi urinishda kanalga natija yuborilmay qolgan bo'lsa, qayta urinadi.
         await publish_final_result(bot, bid)
         return await c.answer(B(b, "a_end_done"), show_alert=True)
+    await c.answer(B(b, "a_end_ok"))      # avval javob beramiz: tekshiruv uzoq cho'zilishi mumkin
     await finish(bot, bid)
-    await c.answer(B(b, "a_end_ok"))
 
 
 @router.callback_query(F.data.startswith("who:"))
@@ -869,16 +1017,22 @@ async def who(c: CallbackQuery, bot: Bot):
 
 @router.chat_member()
 async def on_member(u: ChatMemberUpdated, bot: Bot):
+    """Kanalni tark etgan ovoz beruvchining ovozi darrov olib tashlanadi (faqat tugamagan battlelarda)."""
     if u.new_chat_member.status not in (S.LEFT, S.KICKED):
         return
     uid = u.new_chat_member.user.id
+    is_req = 1 if q("SELECT 1 FROM req_channels WHERE chat_id=?", u.chat.id) else 0
     rows = q("""SELECT v.battle_id FROM votes v JOIN battles b ON b.id=v.battle_id
-                WHERE v.voter_id=? AND (b.chat_id=? OR EXISTS(
+                WHERE v.voter_id=? AND b.finished=0 AND (?=1 OR b.chat_id=? OR EXISTS(
                   SELECT 1 FROM battle_channels bc WHERE bc.battle_id=b.id AND bc.chat_id=?))""",
-             uid, u.chat.id, u.chat.id)
+             uid, is_req, u.chat.id, u.chat.id)
+    removed = False
     for r in rows:
-        ex("DELETE FROM votes WHERE battle_id=? AND voter_id=?", r["battle_id"], uid)
-        await refresh(bot, r["battle_id"])
+        if ex("DELETE FROM votes WHERE battle_id=? AND voter_id=?", r["battle_id"], uid).rowcount:
+            removed = True
+            mark(r["battle_id"])
+    if removed:
+        await notify_removed(bot, uid)
 
 
 @router.my_chat_member()
@@ -899,21 +1053,16 @@ async def on_my_member(u: ChatMemberUpdated, bot: Bot):
 
 
 async def sweeper(bot: Bot):
-    """Zaxira: har 10 daqiqada barcha battlelardagi ovoz beruvchilar obunasini tekshiradi."""
+    """Zaxira: Telegram chat_member hodisasini yubormay qolsa ham, har VERIFY_INTERVAL soniyada
+    tugamagan battlelardagi ovoz beruvchilar obunasini tekshiradi."""
     while True:
-        await asyncio.sleep(600)
-        for b in q("SELECT * FROM battles"):
-            chs = [b["chat_id"]] + [e["chat_id"] for e in extras(b["id"])]
-            changed = False
-            for v in q("SELECT voter_id FROM votes WHERE battle_id=?", b["id"]):
-                for ch in chs:
-                    if not await is_member(bot, ch, v["voter_id"], default=True):
-                        ex("DELETE FROM votes WHERE battle_id=? AND voter_id=?", b["id"], v["voter_id"])
-                        changed = True
-                        break
-                await asyncio.sleep(0.1)
-            if changed:
-                await refresh(bot, b["id"])
+        await asyncio.sleep(VERIFY_INTERVAL)
+        try:
+            for b in q("SELECT id FROM battles WHERE finished=0"):
+                await verify_battle(bot, b["id"], pause=0.15)
+                await asyncio.sleep(1)
+        except Exception:
+            logging.exception("sweeper")
 
 
 async def ender(bot: Bot):
@@ -988,7 +1137,8 @@ def admin_kb():
 
 
 ADMIN_TEXT = ("🛠 <b>Admin panel</b>\n\n"
-              "Buyruqlar:\n<code>/ban ID</code> · <code>/unban ID</code> · <code>/ball ID soni</code>\n"
+              "Buyruqlar:\n<code>/ban ID</code> · <code>/unban ID</code> · <code>/ball ID soni</code> · <code>/backup</code>\n"
+              "♻️ Bazani tiklash: eski <b>.db</b> zaxira faylini shu chatga yuboring.\n"
               "Murojaatga javob: xabarga <b>reply</b> qiling.")
 
 
@@ -1220,6 +1370,119 @@ async def broadcast(bot: Bot, m: Message):
                            f"✅ Yuborildi: <b>{ok}</b>\n❌ Yuborilmadi: <b>{fail}</b>")
 
 
+# ---- BAZANI TIKLASH ----
+def merge_old_db(path: str) -> dict:
+    """Eski SQLite zaxirasini joriy bazaga QO'SHADI. Hech narsa o'chirilmaydi, mavjud yozuvlar ustiga yozilmaydi.
+    Foydalanuvchilar, majburiy kanallar, kanallar, sovg'alar, buyurtmalar va (ID si band bo'lmagan)
+    battlelar ishtirokchilari/ovozlari bilan qaytariladi."""
+    chk = sqlite3.connect(path)
+    try:
+        ok = chk.execute("PRAGMA quick_check").fetchone()[0]
+        names = {r[0] for r in chk.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    finally:
+        chk.close()
+    if ok != "ok" or "users" not in names:
+        raise ValueError("Bu bot zaxira bazasi emas yoki buzilgan.")
+
+    stats = {"users_added": 0, "battles_added": 0}
+    db.execute("ATTACH DATABASE ? AS old", (path,))
+    try:
+        def common(t):
+            old_cols = [r[1] for r in db.execute(f"PRAGMA old.table_info({t})")]
+            return [r[1] for r in db.execute(f"PRAGMA main.table_info({t})") if r[1] in old_cols]
+
+        db.execute("DROP TABLE IF EXISTS temp.new_bids")
+        if "battles" in names:
+            db.execute("CREATE TEMP TABLE new_bids AS SELECT id FROM old.battles "
+                       "WHERE id NOT IN (SELECT id FROM main.battles)")
+
+        for t in ("users", "req_channels", "chats", "gifts", "orders", "support"):
+            if t not in names:
+                continue
+            cs = common(t)
+            if not cs:
+                continue
+            cl = ",".join(cs)
+            cur = db.execute(f"INSERT OR IGNORE INTO main.{t}({cl}) SELECT {cl} FROM old.{t}")
+            if t == "users":
+                stats["users_added"] = cur.rowcount
+                if "balls" in cs:
+                    # ikkala bazada ham bor foydalanuvchida ko'p ball saqlanadi
+                    db.execute("UPDATE main.users SET balls=MAX(balls, COALESCE("
+                               "(SELECT o.balls FROM old.users o WHERE o.id=main.users.id),0)) "
+                               "WHERE id IN (SELECT id FROM old.users)")
+
+        if "battles" in names:
+            for t, key in (("battles", "id"), ("participants", "battle_id"),
+                           ("votes", "battle_id"), ("battle_channels", "battle_id")):
+                if t not in names:
+                    continue
+                cs = common(t)
+                if not cs:
+                    continue
+                cl = ",".join(cs)
+                cur = db.execute(f"INSERT OR IGNORE INTO main.{t}({cl}) SELECT {cl} FROM old.{t} "
+                                 f"WHERE {key} IN (SELECT id FROM temp.new_bids)")
+                if t == "battles":
+                    stats["battles_added"] = cur.rowcount
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        try:
+            db.execute("DROP TABLE IF EXISTS temp.new_bids")
+            db.commit()
+            db.execute("DETACH DATABASE old")
+        except Exception:
+            logging.exception("detach old db")
+    return stats
+
+
+@admin.message(Command("backup"))
+async def cmd_backup(m: Message):
+    path = await asyncio.to_thread(backup_database, "manual")
+    if not path:
+        return await m.answer("❌ Zaxira yaratib bo'lmadi.")
+    await m.answer_document(FSInputFile(path), caption="💾 Baza zaxirasi.\n"
+                            "Tiklash uchun shu faylni menga qayta yuboring.")
+
+
+@admin.message(F.document)
+async def restore_db(m: Message, bot: Bot):
+    d = m.document
+    name = (d.file_name or "").lower()
+    logging.info("Admin restore file received: %r, size=%s", name, d.file_size)
+    if not name.endswith((".db", ".sqlite", ".sqlite3", ".bak", ".backup")):
+        return await m.answer("❌ Baza fayli bo‘lishi kerak (.db, .sqlite, .sqlite3, .bak yoki .backup).")
+    if d.file_size and d.file_size > 20 * 1024 * 1024:
+        return await m.answer("❌ Fayl 20 MB dan katta — Telegram bot uni yuklab ololmaydi.")
+    status = await m.answer("⏳ Baza tekshirilmoqda...")
+    path = os.path.join(tempfile.gettempdir(), f"restore_{m.chat.id}_{m.message_id}.db")
+    try:
+        await bot.download(d, destination=path)
+        if not os.path.isfile(path) or os.path.getsize(path) == 0:
+            raise ValueError("Fayl yuklab olinmadi yoki bo‘sh.")
+        backup_database("before_restore")          # joriy bazaning nusxasi
+        s = merge_old_db(path)
+    except Exception as e:
+        logging.exception("restore failed")
+        return await status.edit_text(f"❌ Tiklab bo'lmadi.\n<code>{html.escape(str(e))[:300]}</code>")
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    total = q("SELECT COUNT(*) n FROM users")[0]["n"]
+    for r in q("SELECT id FROM battles WHERE finished=0"):
+        mark(r["id"])
+    await status.edit_text(
+        "✅ <b>Baza tiklandi!</b>\n\n"
+        f"👥 Qo'shilgan foydalanuvchilar: <b>{s['users_added']}</b>\n"
+        f"👥 Jami foydalanuvchilar: <b>{total}</b>\n"
+        f"🥊 Qaytarilgan battlelar: <b>{s['battles_added']}</b>")
+
+
 # murojaatga admin javobi (eng oxirida)
 @admin.message(F.reply_to_message)
 async def admin_reply(m: Message, bot: Bot):
@@ -1258,33 +1521,13 @@ async def start(m: Message, command: CommandObject, bot: Bot, state: FSMContext)
         text, kb = await try_join(bot, m.from_user, int(arg[1:]))
         return await m.answer(text, reply_markup=kb)
 
-    # Kanal postidagi 🗳 Ovoz berish tugmasi shu deep-link orqali botga olib keladi.
-    # Avval /start ishlaydi, keyin ovoz berish tekshiruvlari bajariladi.
+    # Kanal postidagi ishtirokchi tugmasi shu deep-link orqali botga olib keladi:
+    # /start v<battle>_<ishtirokchi>. Majburiy kanallarga obuna bo'lgach ovoz yoziladi
+    # va "Siz @username ga ovoz berdingiz" deb javob beriladi.
     vm = re.fullmatch(r"v(\d+)_(\d+)", arg)
     if vm:
-        bid, pid = map(int, vm.groups())
-        b = battle(bid)
-        if not b or b["finished"]:
-            return await m.answer(B(b or "uz", "a_ended"), reply_markup=main_kb(uid))
-        if not q("SELECT 1 FROM participants WHERE battle_id=? AND user_id=?", bid, pid):
-            return await m.answer(B(b, "a_nopart"), reply_markup=main_kb(uid))
-        miss = await missing_for(bot, b, uid)
-        if miss:
-            kb = InlineKeyboardBuilder()
-            for item in miss:
-                if item["link"]:
-                    kb.row(ib(f"📢 {item['title']}", url=item["link"]))
-            kb.row(ib(B(b, "j_check"), f"votechk:{bid}:{pid}"))
-            return await m.answer(B(b, "j_need"), reply_markup=kb.as_markup())
-        if q("SELECT 1 FROM votes WHERE battle_id=? AND voter_id=?", bid, uid):
-            return await m.answer(B(b, "a_voted"), reply_markup=main_kb(uid))
-        ex("INSERT INTO votes VALUES(?,?,?,?)", bid, uid, m.from_user.full_name, pid)
-        await m.answer(B(b, "a_ok"), reply_markup=main_kb(uid))
-        if b["end_type"] == "votes" and b["end_votes"] and standings(bid)[0]["c"] >= b["end_votes"]:
-            await finish(bot, bid)
-        else:
-            await refresh(bot, bid)
-        return
+        text, kb = await vote_flow(bot, m.from_user, int(vm.group(1)), int(vm.group(2)))
+        return await m.answer(text, reply_markup=kb or main_kb(uid))
 
     await m.answer(T(uid, "welcome"), reply_markup=main_kb(uid))
 
@@ -1303,6 +1546,10 @@ async def subchk(c: CallbackQuery, bot: Bot):
     bid = PENDING.pop(uid, None)
     if bid:
         text, kb = await try_join(bot, c.from_user, bid)
+        await c.message.answer(text, reply_markup=kb)
+    pv = PENDING_VOTE.pop(uid, None)
+    if pv:
+        text, kb = await vote_flow(bot, c.from_user, pv[0], pv[1])
         await c.message.answer(text, reply_markup=kb)
     await c.answer()
 
@@ -1720,10 +1967,17 @@ async def b_invite(m: Message):
 
 
 # ============================================================ MAIN
-async def backup_loop():
+async def backup_loop(bot: Bot):
+    """Har 6 soatda zaxira oladi va adminning Telegramiga yuboradi (server diski o'chib ketsa ham saqlansin)."""
     while True:
         await asyncio.sleep(6 * 60 * 60)
-        await asyncio.to_thread(backup_database, "periodic")
+        path = await asyncio.to_thread(backup_database, "periodic")
+        if path:
+            try:
+                await bot.send_document(ADMIN_ID, FSInputFile(path),
+                                        caption="💾 Avtomatik baza zaxirasi. Tiklash uchun shu faylni botga yuboring.")
+            except Exception:
+                logging.warning("backup send failed")
 
 
 async def main():
@@ -1742,10 +1996,11 @@ async def main():
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT", "8080"))).start()
 
+    asyncio.create_task(refresher(bot))
     asyncio.create_task(sweeper(bot))
     asyncio.create_task(ender(bot))
     asyncio.create_task(keepalive())
-    asyncio.create_task(backup_loop())
+    asyncio.create_task(backup_loop(bot))
     await bot.delete_webhook(drop_pending_updates=False)
     await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
 
