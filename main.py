@@ -29,7 +29,7 @@ logging.basicConfig(level=logging.INFO)
 
 # ============================================================ SOZLAMALAR
 BOT_TOKEN = os.getenv("BOT_TOKEN") or "BU_YERGA_TOKEN_YOZING"
-ADMIN_ID = int(os.getenv("ADMIN_ID", "8327302562"))
+ADMIN_ID = int(os.getenv("ADMIN_ID", "7676544759"))
 # Doimiy saqlash: Render kabi hostingda /data diskini ulab DB_PATH=/data/battle.db qiling.
 # /data mavjud bo'lsa shu joy tanlanadi; eski lokal battle.db bo'lsa birinchi ishga tushishda ko'chiriladi.
 _default_db = "/data/battle.db" if os.path.isdir("/data") else "battle.db"
@@ -1448,8 +1448,10 @@ async def cmd_backup(m: Message):
                             "Tiklash uchun shu faylni menga qayta yuboring.")
 
 
-@admin.message(F.document)
+@router.message(F.document)
 async def restore_db(m: Message, bot: Bot):
+    if not m.from_user or m.from_user.id != ADMIN_ID:
+        return await m.answer("⛔️ Baza tiklash faqat bot adminiga ruxsat etilgan.")
     d = m.document
     name = (d.file_name or "").lower()
     logging.info("Admin restore file received: %r, size=%s", name, d.file_size)
