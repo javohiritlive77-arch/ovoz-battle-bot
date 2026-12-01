@@ -29,7 +29,7 @@ logging.basicConfig(level=logging.INFO)
 
 # ============================================================ SOZLAMALAR
 BOT_TOKEN = os.getenv("BOT_TOKEN") or "BU_YERGA_TOKEN_YOZING"
-ADMIN_ID = int(os.getenv("ADMIN_ID", "7676544759"))
+ADMIN_ID = int(os.getenv("ADMIN_ID", "8327302562"))
 # Doimiy saqlash: Render kabi hostingda /data diskini ulab DB_PATH=/data/battle.db qiling.
 # /data mavjud bo'lsa shu joy tanlanadi; eski lokal battle.db bo'lsa birinchi ishga tushishda ko'chiriladi.
 _default_db = "/data/battle.db" if os.path.isdir("/data") else "battle.db"
@@ -1110,6 +1110,10 @@ class Gift(StatesGroup):
     qty = State()
 
 
+class AdminUserSearch(StatesGroup):
+    query = State()
+
+
 class Wiz(StatesGroup):
     name = State()
     prize = State()
@@ -1131,6 +1135,7 @@ async def cancel(m: Message, state: FSMContext):
 def admin_kb():
     kb = InlineKeyboardBuilder()
     kb.row(ib("📊 Statistika", "adm:stats"), ib("🏆 Ovoz battlelar", "adm:battles"))
+    kb.row(ib("🔎 Foydalanuvchi qidirish", "adm:usersearch"))
     kb.row(ib("➕ Kanal qo'shish", "adm:chans"), ib("📢 Reklama tarqatish", "adm:bc"))
     kb.row(ib("🛍 Ball do'koni", "adm:shop"))
     return kb.as_markup()
@@ -1217,6 +1222,62 @@ async def gift_qty(m: Message, state: FSMContext):
                    "Endi barcha foydalanuvchilar do'konda ko'radi.")
 
 
+@admin.message(AdminUserSearch.query)
+async def admin_user_search(m: Message, state: FSMContext):
+    raw = (m.text or "").strip()
+    if raw.startswith("/cancel"):
+        await state.clear()
+        return await m.answer("❌ Qidiruv bekor qilindi.", reply_markup=main_kb(m.from_user.id))
+    query = raw.lstrip("@")
+    if not query:
+        return await m.answer("Username yoki ID yuboring.")
+    if query.isdigit():
+        rows = q("SELECT * FROM users WHERE id=?", int(query))
+    else:
+        rows = q("SELECT * FROM users WHERE lower(username)=lower(?) ORDER BY id DESC LIMIT 2", query)
+    if not rows:
+        return await m.answer("❌ Foydalanuvchi topilmadi. ID yoki username ni tekshirib qayta yuboring; /cancel — bekor qilish.")
+    if len(rows) > 1:
+        return await m.answer("Bir nechta mos yozuv chiqdi. Aniq Telegram ID orqali qidiring.")
+    u = rows[0]
+    uid = int(u["id"])
+    referrals = q("SELECT COUNT(*) n FROM users WHERE ref_by=?", uid)[0]["n"]
+    rewarded_refs = q("SELECT COUNT(*) n FROM users WHERE ref_by=? AND rewarded=1", uid)[0]["n"]
+    joined_battles = q("SELECT COUNT(*) n FROM participants WHERE user_id=?", uid)[0]["n"]
+    votes_cast = q("SELECT COUNT(*) n FROM votes WHERE voter_id=?", uid)[0]["n"]
+    votes_received = q("SELECT COUNT(*) n FROM votes WHERE participant_id=?", uid)[0]["n"]
+    created_battles = q("SELECT COUNT(*) n FROM battles b JOIN chats c ON c.chat_id=b.chat_id WHERE c.owner_id=?", uid)[0]["n"]
+    purchases = q("SELECT COUNT(*) n FROM orders WHERE user_id=?", uid)[0]["n"]
+    display_name = html.escape(u["name"] or "—")
+    username = ("@" + html.escape(u["username"])) if u["username"] else "yo'q"
+    joined = html.escape(str(u["joined"] or "Ma'lumot saqlanmagan"))
+    ref_by = str(u["ref_by"] or 0)
+    ref_link = f'<a href="tg://user?id={ref_by}">{ref_by}</a>' if ref_by else "Yo'q"
+    ban_label = "Ha" if u["banned"] else "Yo'q"
+    blocked_label = "Ha" if u["blocked"] else "Yo'q"
+    result = (
+        "🔎 <b>Foydalanuvchi ma'lumotlari</b>\n\n"
+        f"👤 Ism: <b>{display_name}</b>\n"
+        f"🔗 Username: <b>{username}</b>\n"
+        f"🆔 ID: <code>{uid}</code>\n"
+        f"📅 Qo'shilgan sana: <b>{joined}</b> (bazada vaqt emas, sana saqlangan)\n"
+        f"💰 Ball: <b>{u['balls']}</b>\n"
+        f"🌐 Til: <b>{html.escape(str(u['lang'] or 'uz'))}</b>\n"
+        f"🎁 Bonus oxirgi sana: <b>{html.escape(str(u['bonus_date'] or 'Olmagan'))}</b>\n"
+        f"👥 Taklif qilgan: {ref_link}\n"
+        f"👥 Takliflari: <b>{referrals}</b> (bonus olgan: {rewarded_refs})\n"
+        f"🥊 Qatnashgan battle: <b>{joined_battles}</b>\n"
+        f"🏆 O'zi yaratgan battle: <b>{created_battles}</b>\n"
+        f"🗳 Berilgan ovoz: <b>{votes_cast}</b>\n"
+        f"📥 Olgan ovozlari: <b>{votes_received}</b>\n"
+        f"🛍 Xaridlari: <b>{purchases}</b>\n"
+        f"🚫 Ban: <b>{ban_label}</b>\n"
+        f"⛔ Botni bloklagan: <b>{blocked_label}</b>"
+    )
+    await state.clear()
+    await m.answer(result, reply_markup=admin_kb())
+
+
 # ---- buyruqlar ----
 @admin.message(Command("ban", "unban"))
 async def ban(m: Message, command: CommandObject):
@@ -1278,6 +1339,9 @@ async def adm_cb(c: CallbackQuery, state: FSMContext):
             f"🆕 Bugun qo'shilgan: <b>{n('SELECT COUNT(*) n FROM users WHERE joined=?', today())}</b>\n"
             f"🚫 Banlangan: <b>{n('SELECT COUNT(*) n FROM users WHERE banned=1')}</b>\n"
             f"⛔️ Botni bloklaganlar: <b>{n('SELECT COUNT(*) n FROM users WHERE blocked=1')}</b>"), back)
+    elif act == "usersearch":
+        await state.set_state(AdminUserSearch.query)
+        await c.message.answer("🔎 Foydalanuvchi username (@username) yoki Telegram ID sini yuboring.\nBekor qilish: /cancel")
     elif act == "battles":
         # Barcha battlelar: hozir davom etayotganlari ham, tugaganlari ham hisoblanadi.
         rows = q("""SELECT b.chat_id, COUNT(*) bn,
